@@ -1,0 +1,275 @@
+---
+- name: Применение Политики безопасной конфигурации (Hardening Baseline)
+  hosts: linux_servers
+  become: yes
+  gather_facts: yes
+  
+  vars:
+    # Переменные для гибкой настройки
+    siem_server_ip: "10.0.0.50"
+    siem_syslog_port: 514
+    ssh_allowed_group: "ssh_admins"
+    emergency_user: "emergency_admin"
+    
+    # Имена служб в зависимости от ОС
+    ssh_service_name: "{{ 'ssh' if ansible_os_family == 'Debian' else 'sshd' }}"
+    
+  handlers:
+    - name: Restart sshd
+      ansible.builtin.service:
+        name: "{{ ssh_service_name }}"
+        state: restarted
+        
+    - name: Restart auditd
+      ansible.builtin.service:
+        name: auditd
+        state: restarted
+      # auditd не всегда корректно перезапускается через service, используем kill -HUP или restart
+      ignore_errors: yes 
+
+    - name: Restart rsyslog
+      ansible.builtin.service:
+        name: rsyslog
+        state: restarted
+
+    - name: Restart firewalld
+      ansible.builtin.service:
+        name: firewalld
+        state: restarted
+
+  tasks:
+    # =========================================================================
+    # 1.1. Аутентификация и парольная политика (PAM)
+    # =========================================================================
+    - name: Установка пакетов PAM
+      ansible.builtin.package:
+        name:
+          - pam
+          - libpam-pwquality # Для Astra
+          - pam_pwquality    # Для РЕД ОС / Alt
+          - cracklib-dicts
+        state: present
+      ignore_errors: yes # Игнорируем ошибки, если имя пакета отличается в конкретном минорном релизе
+
+    - name: Настройка pam_pwquality.conf (Сложность паролей)
+      ansible.builtin.lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: "^#?\\s*{{ item.key }}"
+        line: "{{ item.key }} = {{ item.value }}"
+      loop:
+        - { key: 'minlen', value: '12' }
+        - { key: 'minclass', value: '3' }
+        - { key: 'dcredit', value: '-1' }
+        - { key: 'ucredit', value: '-1' }
+        - { key: 'lcredit', value: '-1' }
+        - { key: 'ocredit', value: '-1' }
+        - { key: 'remember', value: '10' } # История паролей (требует pam_pwhistory)
+
+    - name: Настройка /etc/login.defs (Срок действия паролей)
+      ansible.builtin.lineinfile:
+        path: /etc/login.defs
+        regexp: "^{{ item.key }}"
+        line: "{{ item.key }}   {{ item.value }}"
+      loop:
+        - { key: 'PASS_MAX_DAYS', value: '90' }
+        - { key: 'PASS_MIN_DAYS', value: '1' }
+        - { key: 'PASS_WARN_AGE', value: '7' }
+
+    - name: Настройка pam_faillock.conf (Блокировка при подборе)
+      ansible.builtin.lineinfile:
+        path: /etc/security/faillock.conf
+        regexp: "^#?\\s*{{ item.key }}"
+        line: "{{ item.key }} = {{ item.value }}"
+      loop:
+        - { key: 'deny', value: '5' }
+        - { key: 'unlock_time', value: '900' } # 15 минут
+        - { key: 'fail_interval', value: '900' }
+        - { key: 'audit' }
+
+    # =========================================================================
+    # 1.2. Безопасный удаленный доступ (SSH)
+    # =========================================================================
+    - name: Применение параметров sshd_config
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "^#?\\s*{{ item.key }}"
+        line: "{{ item.key }} {{ item.value }}"
+        state: present
+      loop:
+        - { key: 'PermitRootLogin', value: 'no' }
+        - { key: 'PasswordAuthentication', value: 'no' }
+        - { key: 'PubkeyAuthentication', value: 'yes' }
+        - { key: 'PermitEmptyPasswords', value: 'no' }
+        - { key: 'StrictModes', value: 'yes' }
+        - { key: 'MaxAuthTries', value: '3' }
+        - { key: 'ClientAliveInterval', value: '300' }
+        - { key: 'ClientAliveCountMax', value: '1' }
+        - { key: 'AllowGroups', value: '{{ ssh_allowed_group }}' }
+        - { key: 'UsePAM', value: 'yes' }
+        # Protocol 2 удален, так как в современных OpenSSH он единственный и параметр устарел
+      notify: Restart sshd
+
+    # =========================================================================
+    # 1.3. Процедура аварийного доступа (Break-Glass)
+    # =========================================================================
+    - name: Создание и блокировка учетной записи emergency_admin
+      ansible.builtin.user:
+        name: "{{ emergency_user }}"
+        shell: /sbin/nologin
+        password_lock: yes
+        create_home: no
+        comment: "Break-Glass Emergency Account"
+
+    # =========================================================================
+    # 2. Мандатный и дискреционный контроль (MAC / SELinux)
+    # =========================================================================
+    - name: Настройка SELinux в режим Enforcing (РЕД ОС / Alt)
+      ansible.builtin.selinux:
+        policy: targeted
+        state: enforcing
+      when: ansible_os_family == 'RedHat' or ansible_os_family == 'AltLinux'
+      # Примечание: требует перезагрузки для полного вступления в силу
+
+    - name: Проверка и включение Parsec (Astra Linux SE)
+      block:
+        - name: Установка уровня конфиденциальности по умолчанию в Parsec
+          ansible.builtin.command:
+            cmd: pdpl -f -h 0x3 # 0x3 - пример уровня (например, "Секретно")
+          changed_when: false
+          failed_when: false
+      when: "'astra' in ansible_distribution|lower"
+
+    # =========================================================================
+    # 3.1. Регистрация событий безопасности (auditd)
+    # =========================================================================
+    - name: Установка auditd
+      ansible.builtin.package:
+        name: audit
+        state: present
+
+    - name: Копирование правил аудита ФСТЭК
+      ansible.builtin.copy:
+        dest: /etc/audit/rules.d/99-fstec-base.rules
+        content: |
+          # 1. Изменение файлов аутентификации и прав доступа
+          -w /etc/passwd -p wa -k identity
+          -w /etc/shadow -p wa -k identity
+          -w /etc/sudoers -p wa -k scope
+          -w /etc/sudoers.d/ -p wa -k scope
+          
+          # 2. Использование привилегий
+          -a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -k priv_esc
+          
+          # 3. Попытки несанкционированного доступа
+          -a always,exit -F arch=b64 -S open,openat,open_by_handle_at -F exit=-EACCES -F auid>=1000 -F auid!=unset -k access_denied
+          -a always,exit -F arch=b64 -S open,openat,open_by_handle_at -F exit=-EPERM -F auid>=1000 -F auid!=unset -k access_denied
+          
+          # 4. Защита самого аудита
+          -w /etc/audit/ -p wa -k audit_config
+          -w /sbin/auditctl -p x -k audit_tools
+          -w /sbin/ausearch -p x -k audit_tools
+          -w /sbin/aureport -p x -k audit_tools
+          
+          # Неизменяемость правил (должно быть в самом конце)
+          -e 2
+        owner: root
+        group: root
+        mode: '0600'
+      notify: Restart auditd
+
+    # =========================================================================
+    # 3.2. Защита и централизация журналов
+    # =========================================================================
+    - name: Настройка systemd-journald (Хранение 1 год)
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/journald.conf
+        regexp: "^#?\\s*MaxRetentionSec"
+        line: "MaxRetentionSec=1year"
+      notify: Restart systemd-journald
+
+    - name: Настройка rsyslog для отправки на SIEM (TLS/ГОСТ TLS настраивается отдельно)
+      ansible.builtin.copy:
+        dest: /etc/rsyslog.d/60-siem-forward.conf
+        content: |
+          # Отправка всех логов на SIEM
+          *.* action(type="omfwd" target="{{ siem_server_ip }}" port="{{ siem_syslog_port }}" protocol="tcp" 
+                     action.resumeRetryCount="-1" queue.type="LinkedList" queue.size="10000")
+        owner: root
+        group: root
+        mode: '0640'
+      notify: Restart rsyslog
+
+    # =========================================================================
+    # 4.1. Контроль целостности (AIDE)
+    # =========================================================================
+    - name: Установка AIDE
+      ansible.builtin.package:
+        name: aide
+        state: present
+
+    - name: Настройка AIDE (Использование SHA512)
+      ansible.builtin.lineinfile:
+        path: /etc/aide.conf
+        regexp: "^ALL = "
+        line: "ALL = p+i+n+u+g+s+m+S+sha512" # sha512 как базовая мера (для ГОСТ КриптоПро AIDE использует stribog)
+
+    # =========================================================================
+    # 5.1. Параметры ядра (sysctl)
+    # =========================================================================
+    - name: Применение параметров безопасности ядра
+      ansible.builtin.sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        sysctl_set: yes
+        state: present
+        reload: yes
+        sysctl_file: /etc/sysctl.d/99-security.conf
+      loop:
+        - { key: 'net.ipv4.ip_forward', value: '0' }
+        - { key: 'net.ipv4.conf.all.accept_redirects', value: '0' }
+        - { key: 'net.ipv4.conf.default.accept_redirects', value: '0' }
+        - { key: 'net.ipv4.conf.all.send_redirects', value: '0' }
+        - { key: 'net.ipv4.conf.all.accept_source_route', value: '0' }
+        - { key: 'net.ipv4.conf.default.accept_source_route', value: '0' }
+        - { key: 'net.ipv4.tcp_syncookies', value: '1' }
+        - { key: 'kernel.randomize_va_space', value: '2' }
+        - { key: 'kernel.dmesg_restrict', value: '1' } # В исходнике было 11, исправлено на 1 (корректное значение)
+
+    # =========================================================================
+    # 5.2. Межсетевое экранирование (firewalld)
+    # =========================================================================
+    - name: Установка firewalld
+      ansible.builtin.package:
+        name: firewalld
+        state: present
+
+    - name: Включение и запуск firewalld
+      ansible.builtin.service:
+        name: firewalld
+        enabled: yes
+        state: started
+
+    - name: Установка политики DROP по умолчанию
+      ansible.builtin.command:
+        cmd: firewall-cmd --set-default-zone=drop
+      changed_when: true
+
+    - name: Разрешение SSH только из подсети управления (пример)
+      ansible.builtin.firewalld:
+        zone: drop
+        source: "10.0.100.0/24" # Замените на вашу подсеть управления
+        service: ssh
+        permanent: yes
+        state: enabled
+      notify: Restart firewalld
+
+    # =========================================================================
+    # 6.3. Контроль дрейфа конфигураций (Drift Detection)
+    # =========================================================================
+    - name: Настройка ежедневной проверки целостности AIDE (Drift Detection)
+      ansible.builtin.cron:
+        name: "FSTEC AIDE Drift Detection"
+        minute: "0"
+        hour: "3"
+        job: "/usr/sbin/aide --check | mail -s 'AIDE Drift Report on $(hostname)' security@company.local"
+        state: present
